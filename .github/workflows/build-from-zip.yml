@@ -1,0 +1,140 @@
+name: Build RemoteMonitor APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'RemoteMonitor-Android-Native-XML-2.6.zip'
+      - 'RemoteMonitor-Android-Native-XML-2.6-with-build-yml.zip'
+      - 'RemoteMonitor-Android-Native-XML-2.6-fixed-v4.zip'
+      - 'RemoteMonitor-Android-Native-XML-2.6-fixed-v5.zip'
+      - 'RemoteMonitor-Android-Native-XML-2.6-fixed-v6.zip'
+      - 'RemoteMonitor-Android-Native-XML-2.6-fixed-v8.zip'
+      - 'RemoteMonitor-Android-Native-XML-2.6-fixed-v7.zip'
+      - 'google-services.json'
+      - '.github/workflows/build-from-zip.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare source project
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/remotemonitor-source"
+          mkdir -p "$WORK_DIR"
+
+          if [[ -f "settings.gradle.kts" && -f "app/build.gradle.kts" ]]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            ZIP_FILE=""
+            for candidate in \
+              "RemoteMonitor-Android-Native-XML-2.6-fixed-v8.zip" \
+              "RemoteMonitor-Android-Native-XML-2.6-fixed-v7.zip" \
+              "RemoteMonitor-Android-Native-XML-2.6-fixed-v6.zip" \
+              "RemoteMonitor-Android-Native-XML-2.6-fixed-v5.zip" \
+              "RemoteMonitor-Android-Native-XML-2.6-fixed-v4.zip" \
+              "RemoteMonitor-Android-Native-XML-2.6.zip" \
+              "RemoteMonitor-Android-Native-XML-2.6-with-build-yml.zip"; do
+              if [[ -f "$candidate" ]]; then
+                ZIP_FILE="$candidate"
+                break
+              fi
+            done
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "::error::Missing RemoteMonitor 2.6 source ZIP. Upload the source ZIP to the repository root (accepted names include RemoteMonitor-Android-Native-XML-2.6.zip, RemoteMonitor-Android-Native-XML-2.6-with-build-yml.zip, RemoteMonitor-Android-Native-XML-2.6-fixed-v4.zip, and RemoteMonitor-Android-Native-XML-2.6-fixed-v5.zip, RemoteMonitor-Android-Native-XML-2.6-fixed-v6.zip, and RemoteMonitor-Android-Native-XML-2.6-fixed-v7.zip, and RemoteMonitor-Android-Native-XML-2.6-fixed-v8.zip), or commit the unzipped Android project."
+              exit 1
+            fi
+            echo "Using source archive: $ZIP_FILE"
+            unzip -q "$ZIP_FILE" -d "$WORK_DIR"
+            PROJECT_DIR="$(find "$WORK_DIR" -type f -name settings.gradle.kts -printf '%h\n' | head -n 1)"
+            if [[ -z "$PROJECT_DIR" ]]; then
+              echo "::error::Could not find settings.gradle.kts inside source ZIP."
+              exit 1
+            fi
+          fi
+
+          if [[ ! -f "$PROJECT_DIR/build.gradle.kts" || ! -f "$PROJECT_DIR/app/build.gradle.kts" ]]; then
+            echo "::error::Android Gradle project is incomplete."
+            exit 1
+          fi
+
+          # Prefer the repository-level Firebase file; otherwise use the copy embedded in the ZIP.
+          if [[ -f "$GITHUB_WORKSPACE/google-services.json" ]]; then
+            FIREBASE_JSON="$GITHUB_WORKSPACE/google-services.json"
+          elif [[ -f "$PROJECT_DIR/google-services.json" ]]; then
+            FIREBASE_JSON="$PROJECT_DIR/google-services.json"
+          elif [[ -f "$PROJECT_DIR/app/src/main/assets/google-services.json" ]]; then
+            FIREBASE_JSON="$PROJECT_DIR/app/src/main/assets/google-services.json"
+          else
+            echo "::error::google-services.json was not found. Add it to the repository root or include it in the source ZIP."
+            exit 1
+          fi
+
+          mkdir -p "$PROJECT_DIR/app/src/main/assets"
+          cp "$FIREBASE_JSON" "$PROJECT_DIR/app/src/main/assets/google-services.json"
+
+          # Firebase and Credential Manager pull AndroidX libraries. Ensure AndroidX is enabled.
+          touch "$PROJECT_DIR/gradle.properties"
+          if grep -q '^android\.useAndroidX=' "$PROJECT_DIR/gradle.properties"; then
+            sed -i 's/^android\.useAndroidX=.*/android.useAndroidX=true/' "$PROJECT_DIR/gradle.properties"
+          else
+            printf '\nandroid.useAndroidX=true\n' >> "$PROJECT_DIR/gradle.properties"
+          fi
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Prepared project at $PROJECT_DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android SDK licenses and install packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::Android SDK sdkmanager was not found."
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          # Feed license prompts non-interactively. Ignore yes(1)'s SIGPIPE after sdkmanager exits.
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -o pipefail
+          if [[ "$LICENSE_STATUS" -ne 0 ]]; then
+            echo "::error::Could not accept Android SDK licenses."
+            exit "$LICENSE_STATUS"
+          fi
+          "$SDKMANAGER" 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Set up Gradle 8.14.4
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.4'
+          cache-disabled: true
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteMonitor-2.6-debug-APK
+          path: ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
